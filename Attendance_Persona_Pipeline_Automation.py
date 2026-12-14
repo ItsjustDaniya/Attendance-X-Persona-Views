@@ -115,6 +115,22 @@ METABASE_HEADERS = {
 }
 
 
+def normalize_user_id(df):
+    df = df.copy()
+    matches = [c for c in df.columns if re.sub(r"[^a-z0-9]", "", str(c).lower()) == "userid"]
+    if len(matches) != 1:
+        raise ValueError(f"Expected one user ID header; found {matches!r}")
+    df = df.rename(columns={matches[0]: "user_id"})
+    df["user_id"] = df["user_id"].astype(str).str.strip().str.replace(",", "", regex=False).str.replace(r"\.0$", "", regex=True)
+    return df
+
+
+def check_card_response(res, card_id):
+    if not res.ok:
+        raise RuntimeError(f"Metabase card {card_id}: HTTP {res.status_code}; response: {res.text[:2000]}")
+    res.raise_for_status()
+
+
 def safe_open_sheet(title):
     """gc.open() wrapped to fail with an actionable message (the exact
     service-account email to share the sheet with) instead of a bare
@@ -193,7 +209,7 @@ def merge_groomers_keep_unlisted(df_raw, df_groomers):
 
 _MONTHS = ("January|February|March|April|May|June|July|August|"
            "September|October|November|December")
-_SECTION_RE = re.compile(rf"({_MONTHS})\s+(?:([A-Z])\s+)?(\d{{4}})", re.I)
+_SECTION_RE = re.compile(rf"({_MONTHS})\s+(?:([A-Z])\s+)?(\d{{4}})(?:\s*-\s*([AB])\b)?", re.I)
 
 
 def align_to_section(df):
@@ -213,7 +229,7 @@ def align_to_section(df):
     m = df["batch_name"].astype(str).str.extract(_SECTION_RE)
     month_year = (m[0].str.capitalize() + ", " + m[2]).where(m[0].notna())
     df["Batch"] = month_year.fillna(df["Batch"]) if "Batch" in df.columns else month_year
-    section = m[1].str.upper()
+    section = m[1].fillna(m[3]).str.upper()
     gem = section.map({"A": "GEM", "B": "Non-GEM"})
     if "gem_label" in df.columns:
         df["gem_label"] = gem.fillna(df["gem_label"])
@@ -229,6 +245,8 @@ print(f"   SA client_email    : {service_info.get('client_email')}")
 # ═══════════════════════════════════════════════════════════════════════════
 # PIPELINE BODY (ported from notebook cells: 56-75)
 # ═══════════════════════════════════════════════════════════════════════════
+stage_errors = []
+
 try:
     # ===== COC - Attendance =====
 
@@ -323,7 +341,7 @@ try:
             headers=METABASE_HEADERS,
             timeout=3600,
         )
-        res.raise_for_status()
+        check_card_response(res, metabase_card_id)
 
         df_raw = pd.DataFrame(res.json())
         print(f"  ✓ Loaded {len(df_raw)} rows")
@@ -392,7 +410,7 @@ try:
     data_groomers = worksheet_groomers.get_all_values()
 
     df_groomers = pd.DataFrame(data_groomers[1:], columns=data_groomers[0])
-    df_groomers = df_groomers.rename(columns={"UserID": "user_id"})
+    df_groomers = normalize_user_id(df_groomers)
     df_groomers["user_id"] = df_groomers["user_id"].astype(str).str.strip()
     print(f"✓ Groomers tracker has {len(df_groomers)} student rows")
     # NOTE: exclusion (Refund Requested / DPD-Foreclosed / Unavailable) now
@@ -413,7 +431,7 @@ try:
         data_master = worksheet_master.get_all_values()
 
         df_master = pd.DataFrame(data_master[1:], columns=data_master[0])
-        df_master = df_master.rename(columns={"User ID ": "user_id"})
+        df_master = normalize_user_id(df_master)
         df_master["user_id"] = df_master["user_id"].astype(str).str.strip()
         df_master = df_master[~df_master["Persona"].isin(["NF", "#N/A"]) & df_master["Persona"].notna()].copy()
 
@@ -461,7 +479,11 @@ try:
         worksheet = sheet.add_worksheet(STUDENT_LEVEL_WORKSHEET, rows=5000, cols=150)
         set_with_dataframe(worksheet, df_lecture_attendance, include_index=False, include_column_header=True)
         print(f"  ✓ Created {STUDENT_LEVEL_WORKSHEET}")
+except Exception as e:
+    stage_errors.append(('COC - Attendance', str(e)))
+    traceback.print_exc()
 
+try:
     # ===== WOW - Attendance =====
 
     # ──────────────────────────────────────────────────────────────────────
@@ -546,7 +568,7 @@ try:
             headers=METABASE_HEADERS,
             timeout=3600,
         )
-        res.raise_for_status()
+        check_card_response(res, metabase_card_id)
 
         df_raw = pd.DataFrame(res.json())
         print(f"  ✓ Loaded {len(df_raw)} rows")
@@ -615,7 +637,7 @@ try:
     data_groomers = worksheet_groomers.get_all_values()
 
     df_groomers = pd.DataFrame(data_groomers[1:], columns=data_groomers[0])
-    df_groomers = df_groomers.rename(columns={"UserID": "user_id"})
+    df_groomers = normalize_user_id(df_groomers)
     df_groomers["user_id"] = df_groomers["user_id"].astype(str).str.strip()
     print(f"✓ Groomers tracker has {len(df_groomers)} student rows")
 
@@ -630,7 +652,7 @@ try:
         data_master = worksheet_master.get_all_values()
 
         df_master = pd.DataFrame(data_master[1:], columns=data_master[0])
-        df_master = df_master.rename(columns={"UserID": "user_id"})
+        df_master = normalize_user_id(df_master)
         df_master["user_id"] = df_master["user_id"].astype(str).str.strip()
         df_master = df_master[~df_master["Persona"].isin(["NF", "#N/A"]) & df_master["Persona"].notna()].copy()
 
@@ -675,7 +697,11 @@ try:
         worksheet = sheet.add_worksheet(STUDENT_LEVEL_WORKSHEET, rows=5000, cols=150)
         set_with_dataframe(worksheet, df_lecture_attendance, include_index=False, include_column_header=True)
         print(f"  ✓ Created {STUDENT_LEVEL_WORKSHEET}")
+except Exception as e:
+    stage_errors.append(('WOW - Attendance', str(e)))
+    traceback.print_exc()
 
+try:
     # ===== COC - Session Completion rate - =====
 
     # ──────────────────────────────────────────────────────────────────────
@@ -769,7 +795,7 @@ try:
             headers=METABASE_HEADERS,
             timeout=3600,
         )
-        res.raise_for_status()
+        check_card_response(res, metabase_card_id)
 
         df_raw = pd.DataFrame(res.json())
         print(f"  ✓ Loaded {len(df_raw)} rows")
@@ -839,7 +865,7 @@ try:
     data_groomers = worksheet_groomers.get_all_values()
 
     df_groomers = pd.DataFrame(data_groomers[1:], columns=data_groomers[0])
-    df_groomers = df_groomers.rename(columns={"UserID": "user_id"})
+    df_groomers = normalize_user_id(df_groomers)
     df_groomers["user_id"] = df_groomers["user_id"].astype(str).str.strip()
     print(f"✓ Groomers tracker has {len(df_groomers)} student rows")
 
@@ -854,7 +880,7 @@ try:
         data_master = worksheet_master.get_all_values()
 
         df_master = pd.DataFrame(data_master[1:], columns=data_master[0])
-        df_master = df_master.rename(columns={"UserID": "user_id"})
+        df_master = normalize_user_id(df_master)
         df_master["user_id"] = df_master["user_id"].astype(str).str.strip()
         df_master = df_master[~df_master["Persona"].isin(["NF", "#N/A"]) & df_master["Persona"].notna()].copy()
 
@@ -899,7 +925,11 @@ try:
         worksheet = sheet.add_worksheet(STUDENT_LEVEL_WORKSHEET, rows=5000, cols=150)
         set_with_dataframe(worksheet, df_session_completion, include_index=False, include_column_header=True)
         print(f"  ✓ Created {STUDENT_LEVEL_WORKSHEET}")
+except Exception as e:
+    stage_errors.append(('COC - Session Completion rate -', str(e)))
+    traceback.print_exc()
 
+try:
     # ===== WOW - Session Completion rate =====
 
     # ──────────────────────────────────────────────────────────────────────
@@ -990,7 +1020,7 @@ try:
             headers=METABASE_HEADERS,
             timeout=3600,
         )
-        res.raise_for_status()
+        check_card_response(res, metabase_card_id)
 
         df_raw = pd.DataFrame(res.json())
         print(f"  ✓ Loaded {len(df_raw)} rows")
@@ -1060,7 +1090,7 @@ try:
     data_groomers = worksheet_groomers.get_all_values()
 
     df_groomers = pd.DataFrame(data_groomers[1:], columns=data_groomers[0])
-    df_groomers = df_groomers.rename(columns={"UserID": "user_id"})
+    df_groomers = normalize_user_id(df_groomers)
     df_groomers["user_id"] = df_groomers["user_id"].astype(str).str.strip()
     print(f"✓ Groomers tracker has {len(df_groomers)} student rows")
 
@@ -1075,7 +1105,7 @@ try:
         data_master = worksheet_master.get_all_values()
 
         df_master = pd.DataFrame(data_master[1:], columns=data_master[0])
-        df_master = df_master.rename(columns={"UserID": "user_id"})
+        df_master = normalize_user_id(df_master)
         df_master["user_id"] = df_master["user_id"].astype(str).str.strip()
         df_master = df_master[~df_master["Persona"].isin(["NF", "#N/A"]) & df_master["Persona"].notna()].copy()
 
@@ -1120,7 +1150,11 @@ try:
         worksheet = sheet.add_worksheet(STUDENT_LEVEL_WORKSHEET, rows=5000, cols=150)
         set_with_dataframe(worksheet, df_session_completion, include_index=False, include_column_header=True)
         print(f"  ✓ Created {STUDENT_LEVEL_WORKSHEET}")
+except Exception as e:
+    stage_errors.append(('WOW - Session Completion rate', str(e)))
+    traceback.print_exc()
 
+try:
     # ===== COC - Avg Time Spent =====
 
     # ──────────────────────────────────────────────────────────────────────
@@ -1216,7 +1250,7 @@ try:
             headers=METABASE_HEADERS,
             timeout=3600,
         )
-        res.raise_for_status()
+        check_card_response(res, metabase_card_id)
 
         df_raw = pd.DataFrame(res.json())
         print(f"  ✓ Loaded {len(df_raw)} rows")
@@ -1286,7 +1320,7 @@ try:
     data_groomers = worksheet_groomers.get_all_values()
 
     df_groomers = pd.DataFrame(data_groomers[1:], columns=data_groomers[0])
-    df_groomers = df_groomers.rename(columns={"UserID": "user_id"})
+    df_groomers = normalize_user_id(df_groomers)
     df_groomers["user_id"] = df_groomers["user_id"].astype(str).str.strip()
     print(f"✓ Groomers tracker has {len(df_groomers)} student rows")
 
@@ -1301,7 +1335,7 @@ try:
         data_master = worksheet_master.get_all_values()
 
         df_master = pd.DataFrame(data_master[1:], columns=data_master[0])
-        df_master = df_master.rename(columns={"User ID ": "user_id"})
+        df_master = normalize_user_id(df_master)
         df_master["user_id"] = df_master["user_id"].astype(str).str.strip()
         df_master = df_master[~df_master["Persona"].isin(["NF", "#N/A"]) & df_master["Persona"].notna()].copy()
 
@@ -1344,7 +1378,11 @@ try:
         worksheet = sheet.add_worksheet(STUDENT_LEVEL_WORKSHEET, rows=5000, cols=150)
         set_with_dataframe(worksheet, df_time_spent, include_index=False, include_column_header=True)
         print(f"  ✓ Created {STUDENT_LEVEL_WORKSHEET}")
+except Exception as e:
+    stage_errors.append(('COC - Avg Time Spent', str(e)))
+    traceback.print_exc()
 
+try:
     # ===== WOW Avg Time Spent =====
 
     # ──────────────────────────────────────────────────────────────────────
@@ -1437,7 +1475,7 @@ try:
             headers=METABASE_HEADERS,
             timeout=3600,
         )
-        res.raise_for_status()
+        check_card_response(res, metabase_card_id)
 
         df_raw = pd.DataFrame(res.json())
         print(f"  ✓ Loaded {len(df_raw)} rows")
@@ -1507,7 +1545,7 @@ try:
     data_groomers = worksheet_groomers.get_all_values()
 
     df_groomers = pd.DataFrame(data_groomers[1:], columns=data_groomers[0])
-    df_groomers = df_groomers.rename(columns={"UserID": "user_id"})
+    df_groomers = normalize_user_id(df_groomers)
     df_groomers["user_id"] = df_groomers["user_id"].astype(str).str.strip()
     print(f"✓ Groomers tracker has {len(df_groomers)} student rows")
 
@@ -1522,7 +1560,7 @@ try:
         data_master = worksheet_master.get_all_values()
 
         df_master = pd.DataFrame(data_master[1:], columns=data_master[0])
-        df_master = df_master.rename(columns={"UserID": "user_id"})
+        df_master = normalize_user_id(df_master)
         df_master["user_id"] = df_master["user_id"].astype(str).str.strip()
         df_master = df_master[~df_master["Persona"].isin(["NF", "#N/A"]) & df_master["Persona"].notna()].copy()
 
@@ -1565,7 +1603,11 @@ try:
         worksheet = sheet.add_worksheet(STUDENT_LEVEL_WORKSHEET, rows=5000, cols=150)
         set_with_dataframe(worksheet, df_time_spent, include_index=False, include_column_header=True)
         print(f"  ✓ Created {STUDENT_LEVEL_WORKSHEET}")
+except Exception as e:
+    stage_errors.append(('WOW Avg Time Spent', str(e)))
+    traceback.print_exc()
 
+try:
     # ===== COC Retention Level =====
 
     # ──────────────────────────────────────────────────────────────────────
@@ -1649,7 +1691,7 @@ try:
             headers=METABASE_HEADERS,
             timeout=3600,
         )
-        res.raise_for_status()
+        check_card_response(res, metabase_card_id)
 
         df_raw = pd.DataFrame(res.json())
         print(f"  ✓ Loaded {len(df_raw)} rows")
@@ -1719,7 +1761,7 @@ try:
     data_groomers = worksheet_groomers.get_all_values()
 
     df_groomers = pd.DataFrame(data_groomers[1:], columns=data_groomers[0])
-    df_groomers = df_groomers.rename(columns={"UserID": "user_id"})
+    df_groomers = normalize_user_id(df_groomers)
     df_groomers["user_id"] = df_groomers["user_id"].astype(str).str.strip()
     print(f"✓ Groomers tracker has {len(df_groomers)} student rows")
 
@@ -1734,7 +1776,7 @@ try:
         data_master = worksheet_master.get_all_values()
 
         df_master = pd.DataFrame(data_master[1:], columns=data_master[0])
-        df_master = df_master.rename(columns={"User ID ": "user_id"})
+        df_master = normalize_user_id(df_master)
         df_master["user_id"] = df_master["user_id"].astype(str).str.strip()
         df_master = df_master[~df_master["Persona"].isin(["NF", "#N/A"]) & df_master["Persona"].notna()].copy()
 
@@ -1777,7 +1819,11 @@ try:
         worksheet = sheet.add_worksheet(STUDENT_LEVEL_WORKSHEET, rows=5000, cols=150)
         set_with_dataframe(worksheet, df_retention, include_index=False, include_column_header=True)
         print(f"  ✓ Created {STUDENT_LEVEL_WORKSHEET}")
+except Exception as e:
+    stage_errors.append(('COC Retention Level', str(e)))
+    traceback.print_exc()
 
+try:
     # ===== WoW Retention Level =====
 
     # ──────────────────────────────────────────────────────────────────────
@@ -1863,7 +1909,7 @@ try:
             headers=METABASE_HEADERS,
             timeout=3600,
         )
-        res.raise_for_status()
+        check_card_response(res, metabase_card_id)
 
         df_raw = pd.DataFrame(res.json())
         print(f"  ✓ Loaded {len(df_raw)} rows")
@@ -1933,7 +1979,7 @@ try:
     data_groomers = worksheet_groomers.get_all_values()
 
     df_groomers = pd.DataFrame(data_groomers[1:], columns=data_groomers[0])
-    df_groomers = df_groomers.rename(columns={"UserID": "user_id"})
+    df_groomers = normalize_user_id(df_groomers)
     df_groomers["user_id"] = df_groomers["user_id"].astype(str).str.strip()
     print(f"✓ Groomers tracker has {len(df_groomers)} student rows")
 
@@ -1948,7 +1994,7 @@ try:
         data_master = worksheet_master.get_all_values()
 
         df_master = pd.DataFrame(data_master[1:], columns=data_master[0])
-        df_master = df_master.rename(columns={"UserID": "user_id"})
+        df_master = normalize_user_id(df_master)
         df_master["user_id"] = df_master["user_id"].astype(str).str.strip()
         df_master = df_master[~df_master["Persona"].isin(["NF", "#N/A"]) & df_master["Persona"].notna()].copy()
 
@@ -1991,7 +2037,11 @@ try:
         worksheet = sheet.add_worksheet(STUDENT_LEVEL_WORKSHEET, rows=5000, cols=150)
         set_with_dataframe(worksheet, df_retention, include_index=False, include_column_header=True)
         print(f"  ✓ Created {STUDENT_LEVEL_WORKSHEET}")
+except Exception as e:
+    stage_errors.append(('WoW Retention Level', str(e)))
+    traceback.print_exc()
 
+try:
     # ===== COC Lecture Rating =====
 
     # ──────────────────────────────────────────────────────────────────────
@@ -2090,7 +2140,7 @@ try:
             headers=METABASE_HEADERS,
             timeout=3600,
         )
-        res.raise_for_status()
+        check_card_response(res, metabase_card_id)
 
         df_raw = pd.DataFrame(res.json())
         print(f"  ✓ Loaded {len(df_raw)} rows")
@@ -2157,7 +2207,7 @@ try:
     data_groomers = worksheet_groomers.get_all_values()
 
     df_groomers = pd.DataFrame(data_groomers[1:], columns=data_groomers[0])
-    df_groomers = df_groomers.rename(columns={"UserID": "user_id"})
+    df_groomers = normalize_user_id(df_groomers)
     df_groomers["user_id"] = df_groomers["user_id"].astype(str).str.strip()
     print(f"✓ Groomers tracker has {len(df_groomers)} student rows")
 
@@ -2172,7 +2222,7 @@ try:
         data_master = worksheet_master.get_all_values()
 
         df_master = pd.DataFrame(data_master[1:], columns=data_master[0])
-        df_master = df_master.rename(columns={"UserID": "user_id"})
+        df_master = normalize_user_id(df_master)
         df_master["user_id"] = df_master["user_id"].astype(str).str.strip()
         df_master = df_master[~df_master["Persona"].isin(["NF", "#N/A"]) & df_master["Persona"].notna()].copy()
 
@@ -2216,7 +2266,11 @@ try:
         worksheet = sheet.add_worksheet(STUDENT_LEVEL_WORKSHEET, rows=5000, cols=150)
         set_with_dataframe(worksheet, df_rating, include_index=False, include_column_header=True)
         print(f"  ✓ Created {STUDENT_LEVEL_WORKSHEET}")
+except Exception as e:
+    stage_errors.append(('COC Lecture Rating', str(e)))
+    traceback.print_exc()
 
+try:
     # ===== WOW Lecture Rating =====
 
     # ──────────────────────────────────────────────────────────────────────
@@ -2315,7 +2369,7 @@ try:
             headers=METABASE_HEADERS,
             timeout=3600,
         )
-        res.raise_for_status()
+        check_card_response(res, metabase_card_id)
 
         df_raw = pd.DataFrame(res.json())
         print(f"  ✓ Loaded {len(df_raw)} rows")
@@ -2382,7 +2436,7 @@ try:
     data_groomers = worksheet_groomers.get_all_values()
 
     df_groomers = pd.DataFrame(data_groomers[1:], columns=data_groomers[0])
-    df_groomers = df_groomers.rename(columns={"UserID": "user_id"})
+    df_groomers = normalize_user_id(df_groomers)
     df_groomers["user_id"] = df_groomers["user_id"].astype(str).str.strip()
     print(f"✓ Groomers tracker has {len(df_groomers)} student rows")
 
@@ -2397,7 +2451,7 @@ try:
         data_master = worksheet_master.get_all_values()
 
         df_master = pd.DataFrame(data_master[1:], columns=data_master[0])
-        df_master = df_master.rename(columns={"UserID": "user_id"})
+        df_master = normalize_user_id(df_master)
         df_master["user_id"] = df_master["user_id"].astype(str).str.strip()
         df_master = df_master[~df_master["Persona"].isin(["NF", "#N/A"]) & df_master["Persona"].notna()].copy()
 
@@ -2441,10 +2495,13 @@ try:
         worksheet = sheet.add_worksheet(STUDENT_LEVEL_WORKSHEET, rows=5000, cols=150)
         set_with_dataframe(worksheet, df_rating, include_index=False, include_column_header=True)
         print(f"  ✓ Created {STUDENT_LEVEL_WORKSHEET}")
-
 except Exception as e:
-    print(f"❌ Pipeline failed: {e}")
+    stage_errors.append(('WOW Lecture Rating', str(e)))
     traceback.print_exc()
+
+if stage_errors:
+    for stage, error in stage_errors:
+        print(f"FAILED: {stage}: {error}")
     sys.exit(1)
 
 mins, secs = divmod(time.time() - start_time, 60)
