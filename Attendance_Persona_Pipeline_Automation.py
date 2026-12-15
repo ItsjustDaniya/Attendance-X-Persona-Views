@@ -2257,15 +2257,66 @@ try:
     sheet = safe_open_by_key(OUTPUT_SHEET_ID)
 
     print(f"\n☁️  Uploading {STUDENT_LEVEL_WORKSHEET}...")
+    if df_rating.empty:
+        raise RuntimeError("WOW Lecture Rating returned no rows")
+
+    from uuid import uuid4
+
+    rows, cols = len(df_rating) + 1, len(df_rating.columns)
+    stage = sheet.add_worksheet(f"_wow_rating_load_{uuid4().hex}", rows=rows, cols=cols)
     try:
-        worksheet = sheet.worksheet(STUDENT_LEVEL_WORKSHEET)
-        worksheet.clear()
-        set_with_dataframe(worksheet, df_rating, include_index=False, include_column_header=True)
-        print(f"  ✓ {STUDENT_LEVEL_WORKSHEET}")
-    except Exception:
-        worksheet = sheet.add_worksheet(STUDENT_LEVEL_WORKSHEET, rows=5000, cols=150)
-        set_with_dataframe(worksheet, df_rating, include_index=False, include_column_header=True)
-        print(f"  ✓ Created {STUDENT_LEVEL_WORKSHEET}")
+        stage.hide()
+        chunk_size = 5000
+        for start in range(0, len(df_rating), chunk_size):
+            end = min(start + chunk_size, len(df_rating))
+            for attempt in range(3):
+                try:
+                    set_with_dataframe(
+                        stage, df_rating.iloc[start:end],
+                        row=1 if start == 0 else start + 2,
+                        include_index=False, include_column_header=start == 0,
+                    )
+                    break
+                except gspread.exceptions.APIError as error:
+                    status = error.response.status_code
+                    if status not in (429, 500, 502, 503, 504) or attempt == 2:
+                        raise
+                    time.sleep(60 if status == 429 else 10 * (attempt + 1))
+            print(f"  Staged {end}/{len(df_rating)} WOW lecture rating rows")
+
+        if stage.row_values(1) != list(map(str, df_rating.columns)):
+            raise RuntimeError("WOW Lecture Rating staging header mismatch")
+
+        try:
+            worksheet = sheet.worksheet(STUDENT_LEVEL_WORKSHEET)
+        except gspread.exceptions.WorksheetNotFound:
+            worksheet = sheet.add_worksheet(STUDENT_LEVEL_WORKSHEET, rows=1, cols=1)
+
+        requests_to_publish = []
+        for dimension, needed, current in (("ROWS", rows, worksheet.row_count),
+                                           ("COLUMNS", cols, worksheet.col_count)):
+            if needed > current:
+                requests_to_publish.append({"appendDimension": {
+                    "sheetId": worksheet.id, "dimension": dimension, "length": needed - current,
+                }})
+        bounds = {"startRowIndex": 0, "endRowIndex": rows,
+                  "startColumnIndex": 0, "endColumnIndex": cols}
+        requests_to_publish.extend([
+            {"repeatCell": {"range": {"sheetId": worksheet.id}, "cell": {},
+                            "fields": "userEnteredValue"}},
+            {"copyPaste": {"source": dict(bounds, sheetId=stage.id),
+                           "destination": dict(bounds, sheetId=worksheet.id),
+                           "pasteType": "PASTE_VALUES"}},
+        ])
+        sheet.batch_update({"requests": requests_to_publish})
+        if worksheet.row_values(1) != list(map(str, df_rating.columns)):
+            raise RuntimeError("WOW Lecture Rating destination header mismatch")
+        print(f"  ✓ {STUDENT_LEVEL_WORKSHEET}: published {len(df_rating)} rows")
+    finally:
+        try:
+            sheet.del_worksheet(stage)
+        except (gspread.exceptions.APIError, requests.exceptions.RequestException) as error:
+            print(f"Could not clean up temporary worksheet {stage.title}: {error}")
 except Exception as e:
     stage_errors.append(('COC Lecture Rating', str(e)))
     traceback.print_exc()
